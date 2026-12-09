@@ -44,9 +44,41 @@ public class RootSettings
     public string BaseApUrl { get; set; } = string.Empty;
 
     // Настройки мониторинга
+    /// <summary>
+    /// Минимальный возраст письма (в минутах), после которого выносится вердикт
+    /// «сделка не создана». Ожидания внутри цикла больше нет: сделка засчитывается,
+    /// если она создана в любой момент между письмом и моментом проверки.
+    /// </summary>
     public int MaxTimeToCreateDealAfterLetter { get; set; }
+
+    /// <summary>
+    /// Верхняя граница окна поиска сделки: сделка должна быть создана не позже
+    /// чем через столько минут после письма. 0 — без ограничения (сделка
+    /// засчитывается, если создана до момента проверки).
+    /// </summary>
+    public int DealMatchMaxDelayMinutes { get; set; }
+
     public int RunIntervalMinutes { get; set; }
     public List<MailboxSettings> MonitoredMailboxes { get; set; } = [];
+
+    // Отсев писем, по которым сделки заведомо не создаются (рассылки, роботы, внутренняя почта)
+    public List<string> IgnoredSenders { get; set; } = [];
+    public List<string> IgnoredDomains { get; set; } = [];
+
+    // Резервное сопоставление: фрагмент тела письма ищем в «Сути» сделки
+    public int DealDescriptionSnippetLength { get; set; } = 300;
+    public int DealDescriptionSnippetMinLength { get; set; } = 60;
+
+    // Отчёт
+    public int ReportMaxRows { get; set; } = 100;
+    public int MonitorErrorThrottleHours { get; set; } = 24;
+    public int LetterRetentionDays { get; set; } = 30;
+
+    // Повторы при транзиентных ошибках
+    public int ImapRetryCount { get; set; } = 3;
+    public int ApiRetryCount { get; set; } = 3;
+    public int SmtpRetryCount { get; set; } = 2;
+    public int RetryDelaySeconds { get; set; } = 30;
 
     // Настройки почтовых уведомлений
     public NotificationSettings NotificationSettings { get; set; } = new();

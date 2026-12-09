@@ -1,94 +1,127 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MPIC
 {
+    /// <summary>
+    /// Учёт сбоев самого монитора (чтение IMAP, запрос к API, отправка отчёта).
+    /// Нужен, чтобы письмо об ошибке не уходило каждый цикл: не чаще одного раза
+    /// в <see cref="_throttle"/> на пару «источник + тип ошибки».
+    /// Отчёты о письмах без сделки ведутся в <see cref="ProcessedLetterStore"/>.
+    /// </summary>
     public class NotificationManager
     {
         private const string StateFilePath = "notification_state.json";
+
+        private readonly string _filePath;
+        private readonly TimeSpan _throttle;
+        private readonly object _sync = new();
         private NotificationState _state;
 
         private class NotificationState
         {
-            // Set of mailbox usernames that are currently considered broken.
-            public HashSet<string> BrokenMailboxes { get; set; } = new HashSet<string>();
-            // Key: mailbox username. Value: Set of message-IDs for which notifications have been sent.
-            public Dictionary<string, HashSet<string>> NotifiedErrors { get; set; } = new Dictionary<string, HashSet<string>>();
+            // Ключ — "источник|тип ошибки"; значение — когда об ошибке уведомляли в последний раз.
+            [JsonPropertyName("monitor_errors")]
+            public Dictionary<string, DateTime> MonitorErrors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         }
 
-        public NotificationManager()
+        public NotificationManager(int throttleHours = 24, string? filePath = null)
         {
+            // Состояние живёт рядом с исполняемым файлом, а не в текущей директории службы
+            _filePath = filePath ?? Path.Combine(AppContext.BaseDirectory, StateFilePath);
+            _throttle = TimeSpan.FromHours(throttleHours > 0 ? throttleHours : 24);
             _state = LoadState();
         }
 
-        private static NotificationState LoadState()
+        public bool ShouldSendMonitorError(string sourceId, string errorType)
         {
-            if (File.Exists(StateFilePath))
+            lock (_sync)
             {
-                try
-                {
-                    var json = File.ReadAllText(StateFilePath);
-                    return JsonSerializer.Deserialize<NotificationState>(json) ?? new NotificationState();
-                }
-                catch
-                {
+                if (!_state.MonitorErrors.TryGetValue(BuildKey(sourceId, errorType), out var lastSentUtc))
+                    return true;
+
+                return DateTime.UtcNow - lastSentUtc >= _throttle;
+            }
+        }
+
+        public void RecordMonitorError(string sourceId, string errorType)
+        {
+            lock (_sync)
+            {
+                _state.MonitorErrors[BuildKey(sourceId, errorType)] = DateTime.UtcNow;
+                SaveStateLocked();
+            }
+        }
+
+        /// <summary>
+        /// Источник снова работает: снимаем отметки, чтобы следующий сбой уведомил сразу,
+        /// а не через сутки.
+        /// </summary>
+        public void ClearMonitorError(string sourceId)
+        {
+            lock (_sync)
+            {
+                var prefix = sourceId + "|";
+                var keys = _state.MonitorErrors.Keys
+                    .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                if (keys.Count == 0)
+                    return;
+
+                foreach (var key in keys)
+                    _state.MonitorErrors.Remove(key);
+
+                SaveStateLocked();
+            }
+        }
+
+        private static string BuildKey(string sourceId, string errorType) => $"{sourceId}|{errorType}";
+
+        private NotificationState LoadState()
+        {
+            try
+            {
+                if (!File.Exists(_filePath))
                     return new NotificationState();
-                }
-            }
 
-            return new NotificationState();
-        }
+                var json = File.ReadAllText(_filePath);
 
-        private void SaveState()
-        {
-            var json = JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(StateFilePath, json);
-        }
+                // У старого файла была другая схема (BrokenMailboxes/NotifiedErrors).
+                // Неизвестные поля игнорируются, поэтому получаем пустое состояние — это ожидаемо.
+                var state = JsonSerializer.Deserialize<NotificationState>(json) ?? new NotificationState();
 
-        public bool ShouldSendFailureNotification(string mailboxId, string? messageId)
-        {
-            // Always notify if we can't track the message
-            if (string.IsNullOrEmpty(messageId)) return true; 
-
-            // If we have records for this mailbox, check if we've already notified for this message
-            if (_state.NotifiedErrors.TryGetValue(mailboxId, out var notifiedMessages))
-            {
-                return !notifiedMessages.Contains(messageId);
-            }
-
-            // No records for this mailbox yet, so we should definitely notify
-            return true;
-        }
-
-        public void RecordFailure(string mailboxId, string? messageId)
-        {
-            _state.BrokenMailboxes.Add(mailboxId);
-
-            if (!string.IsNullOrEmpty(messageId))
-            {
-                if (!_state.NotifiedErrors.ContainsKey(mailboxId))
+                if (state.MonitorErrors.Comparer != StringComparer.OrdinalIgnoreCase)
                 {
-                    _state.NotifiedErrors[mailboxId] = new HashSet<string>();
+                    state.MonitorErrors = new Dictionary<string, DateTime>(
+                        state.MonitorErrors, StringComparer.OrdinalIgnoreCase);
                 }
-                _state.NotifiedErrors[mailboxId].Add(messageId);
+
+                return state;
             }
-            
-            SaveState();
-        }
-
-        public bool ShouldSendSuccessNotification(string mailboxId)
-        {
-            return _state.BrokenMailboxes.Contains(mailboxId);
-        }
-
-        public void RecordSuccess(string mailboxId)
-        {
-            _state.BrokenMailboxes.Remove(mailboxId);
-            // Clean up the error message history for the recovered mailbox
-            if (_state.NotifiedErrors.ContainsKey(mailboxId))
+            catch
             {
-                _state.NotifiedErrors.Remove(mailboxId);
+                return new NotificationState();
             }
-            SaveState();
+        }
+
+        private void SaveStateLocked()
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(_filePath);
+                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                    Directory.CreateDirectory(directory);
+
+                var tempPath = _filePath + ".tmp";
+                File.WriteAllText(tempPath, JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(tempPath, _filePath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                // Падать нельзя: худшее последствие — ещё одно письмо об ошибке
+                Console.WriteLine($"⚠️Не удалось сохранить {StateFilePath}: {ex.Message}");
+            }
         }
     }
 }

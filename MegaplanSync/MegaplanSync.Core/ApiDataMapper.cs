@@ -22,5 +22,12 @@ namespace MegaplanSync.Core
 
             return null;
         }
+
+        public T? MapEntity<T>(string json) where T : class
+        {
+            var responseDeserialized = JsonSerializer.Deserialize<Response<T>>(json);
+            logger.LogDebug("Ответ десериализован");
+            return responseDeserialized?.Data;
+        }
     }
 }

@@ -148,4 +148,8 @@ Resources/data/
 **/processed_letters.json
 **/processed_letters.json.tmp
 
+# Состояние уведомлений о сбоях монитора (runtime-состояние)
+**/notification_state.json
+
 publish
+publish_prev

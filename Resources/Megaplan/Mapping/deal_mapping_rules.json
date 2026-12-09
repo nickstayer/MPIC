@@ -15,6 +15,11 @@
     "NullEquivalent": null
   },
   {
+    "ClassPropertyName": "Description",
+    "ClassPropertyType": "string",
+    "NullEquivalent": null
+  },
+  {
     "ClassPropertyName": "Contractor",
     "ClassPropertyType": "nested-class",
     "NullEquivalent": null

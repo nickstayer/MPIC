@@ -18,6 +18,13 @@ public class Deal : IHasId
     [JsonPropertyName("name")]
     public string? Name { get; set; }
 
+    /// <summary>
+    /// «Суть» сделки. Используется как резервный признак связи с письмом:
+    /// туда попадает тело письма, если интеграция его сохранила.
+    /// </summary>
+    [JsonPropertyName("description")]
+    public string? Description { get; set; }
+
     [JsonPropertyName("contractor")]
     public Contractor.Contractor? Contractor { get; set; }
 

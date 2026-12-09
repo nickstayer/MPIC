@@ -13,6 +13,7 @@ public class Consts
 
     // как в api
     public const string ENTITY_NAME_DEAL = "deal";
+    public const string ENTITY_NAME_CONTRACTOR = "contractor";
 
     public static string MAPPING_DEAL_RULES_FILE = Path.Combine("Megaplan/Mapping", "deal_mapping_rules.json");
 }

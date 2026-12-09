@@ -39,6 +39,7 @@ public class DealPayload
                 ""id"",
                 ""number"",
                 ""name"",
+                ""description"",
                 ""contractor"",
                 ""timeCreated"",
                 ""timeUpdated""
