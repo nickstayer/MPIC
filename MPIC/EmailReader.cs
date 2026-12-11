@@ -131,7 +131,9 @@ namespace MPIC
                     Uid = uid.Id,
                     MessageId = message.MessageId,
                     Sender = message.From.Mailboxes.FirstOrDefault()?.Address,
-                    Subject = message.Subject,
+                    // Тема из «сырых» восьмибитных байтов приходит моджибейком —
+                    // чиним сразу, чтобы нормальный текст попал в отчёт, лог и пересылку.
+                    Subject = HeaderTextDecoder.Repair(message.Subject, HeaderTextDecoder.GetBodyCharset(message)),
                     ReceivedDate = receivedByUid.TryGetValue(uid, out var receivedDate)
                         ? receivedDate
                         : message.Date,
