@@ -16,6 +16,12 @@ namespace MPIC;
 /// </summary>
 public class MpicWorker : BackgroundService
 {
+    /// <summary>Сколько циклов подряд пробуем переслать письмо одному адресату.</summary>
+    private const int MaxForwardAttemptsPerAddress = 5;
+
+    /// <summary>Сколько писем одного ящика перечитываем и отправляем за один заход.</summary>
+    private const int ForwardBatchSize = 5;
+
     private readonly ILogger<MpicWorker> _logger;
     private readonly RootSettings _settings;
 
@@ -36,6 +42,9 @@ public class MpicWorker : BackgroundService
         var emailService = new EmailService(_settings.NotificationSettings, logger, _settings.SmtpRetryCount, retryDelay);
         var notificationManager = new NotificationManager(_settings.MonitorErrorThrottleHours);
         var processedLetterStore = new ProcessedLetterStore(retentionDays: _settings.LetterRetentionDays);
+
+        if (!ValidateRecipientSettings(logger, emailService))
+            return;
 
         if (_settings.MonitoredMailboxes.Count == 0)
         {
@@ -101,7 +110,54 @@ public class MpicWorker : BackgroundService
         MegaplanSync.Core.Interfaces.ILogger logger, EmailService emailService, string message)
     {
         logger.LogCritical($"❌{message}");
+
+        // Без получателей отчёта отправить уведомление некому — остаётся только лог.
+        if (emailService.ReportEmails.Count == 0)
+            return;
+
         await emailService.SendNotificationAsync("Критическая ошибка MPIC", message);
+        await emailService.CloseAsync();
+    }
+
+    /// <summary>
+    /// Проверяет получателей отчёта и пересылки до начала работы. Опечатка в адресе
+    /// не должна превращаться в молчаливое отсутствие писем: проверка не запускается,
+    /// ошибка видна в файловом логе и журнале событий.
+    /// </summary>
+    private static bool ValidateRecipientSettings(
+        MegaplanSync.Core.Interfaces.ILogger logger, EmailService emailService)
+    {
+        if (emailService.ReportEmails.Count == 0)
+        {
+            logger.LogCritical(
+                "❌Не заданы получатели отчёта (NotificationSettings:ReportEmails). Проверка не запущена.");
+            return false;
+        }
+
+        var invalidReport = emailService.ReportEmails
+            .Where(address => !EmailAddresses.IsValid(address))
+            .ToList();
+        if (invalidReport.Count > 0)
+        {
+            logger.LogCritical(
+                $"❌Некорректные адреса в ReportEmails: {string.Join(", ", invalidReport)}. Проверка не запущена.");
+            return false;
+        }
+
+        var invalidForward = emailService.ForwardEmails
+            .Where(address => !EmailAddresses.IsValid(address))
+            .ToList();
+        if (invalidForward.Count > 0)
+        {
+            logger.LogCritical(
+                $"❌Некорректные адреса в ForwardEmails: {string.Join(", ", invalidForward)}. Проверка не запущена.");
+            return false;
+        }
+
+        if (emailService.ForwardEmails.Count == 0)
+            logger.LogInformation("Пересылка писем без сделки выключена: ForwardEmails пуст.");
+
+        return true;
     }
 
     private async Task RunCycleAsync(
@@ -112,22 +168,30 @@ public class MpicWorker : BackgroundService
         TimeSpan retryDelay,
         CancellationToken stoppingToken)
     {
-        // 1. Забираем новые письма по водяному знаку UID.
-        foreach (var mailbox in _settings.MonitoredMailboxes)
+        try
         {
-            if (stoppingToken.IsCancellationRequested)
-                return;
+            // 1. Забираем новые письма по водяному знаку UID.
+            foreach (var mailbox in _settings.MonitoredMailboxes)
+            {
+                if (stoppingToken.IsCancellationRequested)
+                    return;
 
-            await ReadMailboxAsync(
-                logger, emailService, notificationManager, store, mailbox, retryDelay, stoppingToken);
+                await ReadMailboxAsync(
+                    logger, emailService, notificationManager, store, mailbox, retryDelay, stoppingToken);
+            }
+
+            // 2. Выносим вердикты письмам, которым уже пора.
+            await EvaluatePendingLettersAsync(
+                logger, emailService, notificationManager, store, retryDelay, stoppingToken);
+
+            // 3. Отчёт, затем пересылки писем без сделки — одним SMTP-соединением на цикл.
+            await SendReportAndForwardsAsync(logger, emailService, store, retryDelay, stoppingToken);
         }
-
-        // 2. Выносим вердикты письмам, которым уже пора.
-        await EvaluatePendingLettersAsync(
-            logger, emailService, notificationManager, store, retryDelay, stoppingToken);
-
-        // 3. Отправляем сводный отчёт по новым сбоям.
-        await SendDigestAsync(logger, emailService, store);
+        finally
+        {
+            // Соединение не должно жить между циклами: SMTP-сервер закроет его сам.
+            await emailService.CloseAsync();
+        }
     }
 
     private async Task ReadMailboxAsync(
@@ -187,15 +251,16 @@ public class MpicWorker : BackgroundService
                 _settings.DealDescriptionSnippetLength,
                 _settings.DealDescriptionSnippetMinLength);
 
-            store.AddLetter(mailbox.Username, letter, snippet);
+            store.AddLetter(mailbox.Username, letter, snippet, result.UidValidity);
             added++;
         }
 
         store.UpdateWatermark(mailbox.Username, result.UidValidity, result.MaxUid);
         store.Save();
 
-        logger.LogInformation(added > 0 || ignored > 0
-            ? $"Ящик {mailbox.Username}: новых писем к проверке {added}, проигнорировано {ignored}."
+        logger.LogInformation(added > 0 || ignored > 0 || result.SkippedForwarded > 0
+            ? $"Ящик {mailbox.Username}: новых писем к проверке {added}, проигнорировано {ignored}, " +
+              $"пропущено пересланных MPIC {result.SkippedForwarded}."
             : $"Ящик {mailbox.Username}: новых писем нет.");
     }
 
@@ -302,28 +367,310 @@ public class MpicWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Отправляет сводный отчёт, затем пересылает письма без сделки получателям
+    /// ForwardEmails. Отчёт и пересылки независимы: сбой одного не мешает другому.
+    /// Оба этапа используют одно SMTP-соединение цикла.
+    /// </summary>
+    private async Task SendReportAndForwardsAsync(
+        MegaplanSync.Core.Interfaces.ILogger logger,
+        EmailService emailService,
+        ProcessedLetterStore store,
+        TimeSpan retryDelay,
+        CancellationToken stoppingToken)
+    {
+        var unreported = store.GetUnreported();
+        var forwardingEnabled = emailService.ForwardEmails.Count > 0;
+
+        List<(string Mailbox, ProcessedLetterStore.LetterRecord Letter)> forwardCandidates =
+            forwardingEnabled ? store.GetForwardCandidates() : [];
+
+        if (unreported.Count == 0 && forwardCandidates.Count == 0)
+            return;
+
+        if (unreported.Count > 0)
+            await SendDigestAsync(logger, emailService, store, unreported, forwardingEnabled, stoppingToken);
+
+        if (forwardCandidates.Count > 0)
+            await ForwardLettersAsync(logger, emailService, store, forwardCandidates, retryDelay, stoppingToken);
+    }
+
     private async Task SendDigestAsync(
         MegaplanSync.Core.Interfaces.ILogger logger,
         EmailService emailService,
-        ProcessedLetterStore store)
+        ProcessedLetterStore store,
+        List<(string Mailbox, ProcessedLetterStore.LetterRecord Letter)> unreported,
+        bool forwardingEnabled,
+        CancellationToken stoppingToken)
     {
-        var unreported = store.GetUnreported();
-        if (unreported.Count == 0)
-            return;
-
         var (subject, body) = DigestBuilder.Build(unreported, _settings.ReportMaxRows);
 
-        if (!await emailService.SendNotificationAsync(subject, body))
+        if (!await emailService.SendNotificationAsync(subject, body, stoppingToken))
         {
             logger.LogWarning("⚠️Отчёт не отправлен, повторю в следующем цикле.");
             return;
         }
 
-        store.MarkNotified(unreported.Select(u => (u.Mailbox, u.Letter.Uid)));
+        // При выключенной пересылке письма помечаются как «пересылать не нужно»:
+        // включение ForwardEmails позже не приведёт к лавине старых писем.
+        store.MarkNotified(
+            unreported.Select(u => (u.Mailbox, u.Letter.Uid)),
+            forwardingEnabled ? null : "пересылка выключена");
         store.Save();
 
         logger.LogInformation($"Отчёт отправлен: писем без сделки {unreported.Count}.");
     }
+
+    /// <summary>
+    /// Пересылает письма без сделки: на каждый адрес ForwardEmails уходит отдельное
+    /// письмо с оригинальным телом и всеми вложениями. Доставка учитывается по адресам,
+    /// поэтому повтор после частичного сбоя не дублирует уже доставленные экземпляры.
+    /// Письма перечитываются по UID пачками на ящик (одно IMAP-подключение на пачку).
+    /// </summary>
+    private async Task ForwardLettersAsync(
+        MegaplanSync.Core.Interfaces.ILogger logger,
+        EmailService emailService,
+        ProcessedLetterStore store,
+        List<(string Mailbox, ProcessedLetterStore.LetterRecord Letter)> candidates,
+        TimeSpan retryDelay,
+        CancellationToken stoppingToken)
+    {
+        var pending = candidates
+            .Where(candidate => GetPendingAddresses(emailService, candidate.Letter).Count > 0)
+            .ToList();
+
+        if (pending.Count == 0)
+            return;
+
+        var mailboxes = _settings.MonitoredMailboxes
+            .GroupBy(mailbox => mailbox.Username, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+
+        int forwarded = 0, failed = 0, impossible = 0;
+
+        foreach (var group in pending.GroupBy(candidate => candidate.Mailbox, StringComparer.OrdinalIgnoreCase))
+        {
+            if (stoppingToken.IsCancellationRequested)
+                return;
+
+            if (!mailboxes.TryGetValue(group.Key, out var mailbox))
+            {
+                impossible += MarkAllGaveUp(
+                    logger, store, emailService, group.Key,
+                    group.Select(candidate => candidate.Letter).ToList(),
+                    "ящик не найден в MonitoredMailboxes");
+                continue;
+            }
+
+            // Читаем и отправляем небольшими пачками: держать в памяти вложения
+            // всех писем ящика одновременно нельзя.
+            foreach (var chunk in group.OrderBy(candidate => candidate.Letter.ReceivedUtc).Chunk(ForwardBatchSize))
+            {
+                if (stoppingToken.IsCancellationRequested)
+                    return;
+
+                ImapForwardFetchResult fetched;
+                try
+                {
+                    var reader = new EmailReader(mailbox.Username, mailbox.Password, _settings.Imap);
+                    var uids = chunk.Select(candidate => candidate.Letter.Uid).ToList();
+
+                    fetched = await RetryPolicy.ExecuteAsync(
+                        ct => reader.GetMessagesByUidsAsync(uids, ForwardBuilder.MaxMessageSizeBytes, ct),
+                        _settings.ImapRetryCount,
+                        retryDelay,
+                        logger,
+                        $"перечитывание писем для пересылки ({mailbox.Username})",
+                        stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // Временный сбой чтения: попытку пересылки не расходуем, письма
+                    // остаются в очереди и будут пересланы в следующем цикле.
+                    logger.LogWarning(
+                        $"⚠️Ящик {group.Key}: не удалось перечитать письма для пересылки " +
+                        $"({ex.Message}). Повторю в следующем цикле.");
+                    continue;
+                }
+
+                foreach (var (mailboxUsername, letter) in chunk)
+                {
+                    if (stoppingToken.IsCancellationRequested)
+                        return;
+
+                    var addresses = GetPendingAddresses(emailService, letter);
+                    if (addresses.Count == 0)
+                        continue;
+
+                    // Нумерация папки неизвестна или сменилась — под тем же UID может
+                    // лежать другое письмо, пересылать его нельзя.
+                    if (!letter.UidValidity.HasValue)
+                    {
+                        impossible += MarkLetterGaveUp(
+                            logger, store, mailboxUsername, letter, addresses,
+                            "UIDVALIDITY письма неизвестен (прочитано старой версией)");
+                        continue;
+                    }
+
+                    if (letter.UidValidity.Value != fetched.UidValidity)
+                    {
+                        impossible += MarkLetterGaveUp(
+                            logger, store, mailboxUsername, letter, addresses,
+                            "UIDVALIDITY папки изменился, письмо не перечитано");
+                        continue;
+                    }
+
+                    if (fetched.TooLargeUids.Contains(letter.Uid))
+                    {
+                        impossible += MarkLetterGaveUp(
+                            logger, store, mailboxUsername, letter, addresses,
+                            $"письмо больше лимита {ForwardBuilder.MaxMessageSizeBytes / (1024 * 1024)} МБ");
+                        continue;
+                    }
+
+                    if (!fetched.Messages.TryGetValue(letter.Uid, out var original))
+                    {
+                        impossible += MarkLetterGaveUp(
+                            logger, store, mailboxUsername, letter, addresses,
+                            "письмо не найдено в ящике");
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(letter.MessageId)
+                        && !string.Equals(letter.MessageId, original.MessageId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        impossible += MarkLetterGaveUp(
+                            logger, store, mailboxUsername, letter, addresses,
+                            "Message-ID прочитанного письма не совпал с записанным");
+                        continue;
+                    }
+
+                    try
+                    {
+                        foreach (var address in addresses)
+                        {
+                            var forward = ForwardBuilder.Build(
+                                original,
+                                mailboxUsername,
+                                letter.ReceivedUtc ?? DateTime.UtcNow,
+                                letter.MessageId,
+                                address,
+                                _settings.NotificationSettings.SenderEmail);
+
+                            if (await emailService.SendForwardAsync(forward, address, stoppingToken))
+                            {
+                                store.MarkForwarded(mailboxUsername, letter.Uid, address);
+                                forwarded++;
+
+                                logger.LogInformation(
+                                    $"✅Ящик {mailboxUsername}: письмо от {letter.Sender} " +
+                                    $"({FormatReceived(letter.ReceivedUtc)}, {FormatSubject(letter.Subject)}) переслано на {address}.");
+                                continue;
+                            }
+
+                            failed++;
+                            var attempts = store.RegisterForwardFailure(mailboxUsername, letter.Uid, address);
+
+                            if (attempts >= MaxForwardAttemptsPerAddress)
+                            {
+                                store.MarkForwardGaveUp(
+                                    mailboxUsername, letter.Uid, address,
+                                    $"не удалось отправить за {attempts} циклов");
+
+                                logger.LogError(
+                                    $"❌Ящик {mailboxUsername}: пересылка письма от {letter.Sender} на {address} " +
+                                    $"отменена после {attempts} неудачных попыток.");
+                            }
+                            else
+                            {
+                                logger.LogWarning(
+                                    $"⚠️Ящик {mailboxUsername}: пересылка письма от {letter.Sender} на {address} " +
+                                    $"не удалась (попытка {attempts} из {MaxForwardAttemptsPerAddress}).");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        // Сохраняем даже при остановке службы: иначе после перезапуска
+                        // уже доставленные экземпляры уйдут повторно.
+                        store.Save();
+                    }
+                }
+            }
+        }
+
+        logger.LogInformation(
+            $"Пересылка писем без сделки: отправлено {forwarded}, ошибок {failed}, невозможно {impossible}.");
+    }
+
+    /// <summary>
+    /// Адреса из ForwardEmails, которым письмо ещё не доставлено и пересылка не отменена.
+    /// </summary>
+    private static List<string> GetPendingAddresses(
+        EmailService emailService, ProcessedLetterStore.LetterRecord letter)
+    {
+        var pending = new List<string>();
+
+        foreach (var address in emailService.ForwardEmails)
+        {
+            if (letter.Forwarding != null
+                && letter.Forwarding.TryGetValue(address, out var record)
+                && (record.ForwardedUtc.HasValue || !string.IsNullOrEmpty(record.GaveUp)))
+            {
+                continue;
+            }
+
+            pending.Add(address);
+        }
+
+        return pending;
+    }
+
+    private static int MarkLetterGaveUp(
+        MegaplanSync.Core.Interfaces.ILogger logger,
+        ProcessedLetterStore store,
+        string mailboxUsername,
+        ProcessedLetterStore.LetterRecord letter,
+        List<string> addresses,
+        string reason)
+    {
+        foreach (var address in addresses)
+            store.MarkForwardGaveUp(mailboxUsername, letter.Uid, address, reason);
+
+        logger.LogWarning(
+            $"⚠️Ящик {mailboxUsername}: письмо от {letter.Sender} " +
+            $"({FormatReceived(letter.ReceivedUtc)}, {FormatSubject(letter.Subject)}) не будет переслано: {reason}.");
+
+        return addresses.Count;
+    }
+
+    private static int MarkAllGaveUp(
+        MegaplanSync.Core.Interfaces.ILogger logger,
+        ProcessedLetterStore store,
+        EmailService emailService,
+        string mailboxUsername,
+        List<ProcessedLetterStore.LetterRecord> letters,
+        string reason)
+    {
+        var count = 0;
+
+        foreach (var letter in letters)
+            count += MarkLetterGaveUp(
+                logger, store, mailboxUsername, letter,
+                GetPendingAddresses(emailService, letter), reason);
+
+        return count;
+    }
+
+    private static string FormatReceived(DateTime? receivedUtc) =>
+        receivedUtc?.ToLocalTime().ToString("dd.MM.yyyy HH:mm") ?? "время неизвестно";
+
+    private static string FormatSubject(string? subject) =>
+        string.IsNullOrWhiteSpace(subject) ? "(без темы)" : $"«{subject}»";
 
     private static async Task SendMonitorErrorAsync(
         MegaplanSync.Core.Interfaces.ILogger logger,

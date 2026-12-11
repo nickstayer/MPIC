@@ -1,6 +1,7 @@
 using MailKit;
 using MailKit.Net.Imap;
 using MailKit.Search;
+using MimeKit;
 
 namespace MPIC
 {
@@ -17,10 +18,28 @@ namespace MPIC
 
         /// <summary>Письма, пришедшие после последнего обработанного UID.</summary>
         public List<EmailDetails> Letters { get; init; } = [];
+
+        /// <summary>Сколько писем пропущено как пересланные самим MPIC (защита от петли).</summary>
+        public int SkippedForwarded { get; init; }
     }
 
     /// <summary>
-    /// Читает новые письма из папки ящика по UID-водяному знаку.
+    /// Результат перечитывания писем по UID для пересылки.
+    /// </summary>
+    public class ImapForwardFetchResult
+    {
+        public uint UidValidity { get; init; }
+
+        /// <summary>Прочитанные письма по UID.</summary>
+        public Dictionary<uint, MimeMessage> Messages { get; init; } = [];
+
+        /// <summary>UID писем, которые не пройдут в SMTP по размеру.</summary>
+        public List<uint> TooLargeUids { get; init; } = [];
+    }
+
+    /// <summary>
+    /// Читает новые письма из папки ящика по UID-водяному знаку и перечитывает
+    /// конкретные письма целиком (для пересылки с вложениями).
     /// Параметры IMAP-подключения берутся из конфигурации (секция MPIC:Imap).
     /// </summary>
     public class EmailReader
@@ -90,12 +109,22 @@ namespace MPIC
             }
 
             var letters = new List<EmailDetails>(uids.Count);
+            var skippedForwarded = 0;
+
             foreach (var uid in uids)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Тело нужно для резервного поиска по «Сути» сделки, поэтому читаем письмо целиком.
                 var message = await inbox.GetMessageAsync(uid, cancellationToken);
+
+                // Пересланное самим MPIC письмо не проверяем: иначе при совпадении
+                // адреса пересылки с мониторимым ящиком получится петля.
+                if (ForwardBuilder.IsForwarded(message))
+                {
+                    skippedForwarded++;
+                    continue;
+                }
 
                 letters.Add(new EmailDetails
                 {
@@ -111,7 +140,77 @@ namespace MPIC
             }
 
             await client.DisconnectAsync(true, cancellationToken);
-            return new ImapReadResult { UidValidity = uidValidity, MaxUid = maxUid, Letters = letters };
+            return new ImapReadResult
+            {
+                UidValidity = uidValidity,
+                MaxUid = maxUid,
+                Letters = letters,
+                SkippedForwarded = skippedForwarded
+            };
+        }
+
+        /// <summary>
+        /// Перечитывает указанные письма целиком (тело и вложения) одним IMAP-подключением.
+        /// Сначала запрашиваются размеры: письма больше лимита SMTP не скачиваются,
+        /// они попадают в <see cref="ImapForwardFetchResult.TooLargeUids"/>.
+        /// Ошибки не перехватываются — повторы делает вызывающая сторона.
+        /// </summary>
+        public async Task<ImapForwardFetchResult> GetMessagesByUidsAsync(
+            IEnumerable<uint> uids,
+            long maxMessageSizeBytes,
+            CancellationToken cancellationToken = default)
+        {
+            var requested = uids.Distinct().OrderBy(uid => uid).ToList();
+            if (requested.Count == 0)
+                return new ImapForwardFetchResult();
+
+            using var client = new ImapClient();
+
+            await client.ConnectAsync(_imap.Host, _imap.Port, _imap.UseSsl, cancellationToken);
+            await client.AuthenticateAsync(_userName, _password, cancellationToken);
+
+            var inbox = client.GetFolder(_imap.MailboxName);
+            await inbox.OpenAsync(FolderAccess.ReadOnly, cancellationToken);
+
+            uint uidValidity = inbox.UidValidity;
+            var uniqueIds = requested.Select(uid => new UniqueId(uid)).ToList();
+            var summaries = await inbox.FetchAsync(uniqueIds, MessageSummaryItems.Size, cancellationToken);
+
+            var sizeByUid = new Dictionary<uint, uint>();
+            foreach (var summary in summaries)
+            {
+                if (summary.Size.HasValue)
+                    sizeByUid[summary.UniqueId.Id] = summary.Size.Value;
+            }
+
+            var messages = new Dictionary<uint, MimeMessage>();
+            var tooLarge = new List<uint>();
+
+            foreach (var uid in requested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Письма в папке уже нет (переместили или удалили) — пропускаем.
+                if (!sizeByUid.TryGetValue(uid, out var size))
+                    continue;
+
+                if (maxMessageSizeBytes > 0 && size > maxMessageSizeBytes)
+                {
+                    tooLarge.Add(uid);
+                    continue;
+                }
+
+                messages[uid] = await inbox.GetMessageAsync(new UniqueId(uid), cancellationToken);
+            }
+
+            await client.DisconnectAsync(true, cancellationToken);
+
+            return new ImapForwardFetchResult
+            {
+                UidValidity = uidValidity,
+                Messages = messages,
+                TooLargeUids = tooLarge
+            };
         }
     }
 }

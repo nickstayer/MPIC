@@ -16,7 +16,18 @@ public class NotificationSettings
     public bool UseSsl { get; set; }
     public string SenderEmail { get; set; } = string.Empty;
     public string SenderPassword { get; set; } = string.Empty;
-    public string RecipientEmail { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Получатели сводного отчёта и уведомлений о сбоях монитора.
+    /// Раньше это был один адрес RecipientEmail.
+    /// </summary>
+    public List<string> ReportEmails { get; set; } = [];
+
+    /// <summary>
+    /// Получатели пересылки писем, по которым не создана сделка.
+    /// Пустой список — пересылка выключена.
+    /// </summary>
+    public List<string> ForwardEmails { get; set; } = [];
 }
 
 /// <summary>

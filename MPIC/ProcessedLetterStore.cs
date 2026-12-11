@@ -42,6 +42,15 @@ public class ProcessedLetterStore
         // Ключ — логин ящика.
         [JsonPropertyName("mailboxes")]
         public Dictionary<string, MailboxState> Mailboxes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Признак, что миграция под пересылку уже выполнена: письма, отчитанные
+        /// до появления пересылки, не пересылаются задним числом. Отдельный флаг
+        /// нужен, чтобы не пометить пропущенными письма, отчитанные уже после
+        /// обновления (служба могла остановиться между отчётом и пересылкой).
+        /// </summary>
+        [JsonPropertyName("forwarding_initialized")]
+        public bool ForwardingInitialized { get; set; }
     }
 
     public class MailboxState
@@ -62,6 +71,14 @@ public class ProcessedLetterStore
     {
         [JsonPropertyName("uid")]
         public uint Uid { get; set; }
+
+        /// <summary>
+        /// UIDVALIDITY папки на момент чтения письма. Перечитывание по UID имеет смысл
+        /// только внутри одной версии нумерации: при переиндексации под тем же UID
+        /// может лежать другое письмо.
+        /// </summary>
+        [JsonPropertyName("uid_validity")]
+        public uint? UidValidity { get; set; }
 
         [JsonPropertyName("message_id")]
         public string? MessageId { get; set; }
@@ -92,6 +109,38 @@ public class ProcessedLetterStore
         /// </summary>
         [JsonPropertyName("snippet")]
         public string? Snippet { get; set; }
+
+        /// <summary>
+        /// Причина, по которой письмо не пересылается (отчитано до появления пересылки,
+        /// пересылка выключена настройкой). null — пересылка письма ещё возможна.
+        /// </summary>
+        [JsonPropertyName("forward_skipped")]
+        public string? ForwardSkipped { get; set; }
+
+        /// <summary>
+        /// Состояние пересылки по каждому адресату: ключ — адрес из ForwardEmails.
+        /// null — попыток пересылки ещё не было.
+        /// </summary>
+        [JsonPropertyName("forwarding")]
+        public Dictionary<string, ForwardingRecord>? Forwarding { get; set; }
+    }
+
+    /// <summary>
+    /// Доставка пересылки одному адресату.
+    /// </summary>
+    public class ForwardingRecord
+    {
+        /// <summary>Сколько циклов подряд не удавалось отправить письмо.</summary>
+        [JsonPropertyName("attempts")]
+        public int Attempts { get; set; }
+
+        /// <summary>Когда пересылка была доставлена.</summary>
+        [JsonPropertyName("forwarded_utc")]
+        public DateTime? ForwardedUtc { get; set; }
+
+        /// <summary>Причина, по которой пересылка больше не будет повторяться.</summary>
+        [JsonPropertyName("gave_up")]
+        public string? GaveUp { get; set; }
     }
 
     public const string OutcomeDealFound = "deal_found";
@@ -147,7 +196,7 @@ public class ProcessedLetterStore
     /// <summary>
     /// Добавляет письмо в состояние как ожидающее вердикта.
     /// </summary>
-    public void AddLetter(string mailboxUsername, EmailDetails letter, string? snippet)
+    public void AddLetter(string mailboxUsername, EmailDetails letter, string? snippet, uint uidValidity)
     {
         lock (_sync)
         {
@@ -155,6 +204,7 @@ public class ProcessedLetterStore
             mailbox.Letters.Add(new LetterRecord
             {
                 Uid = letter.Uid,
+                UidValidity = uidValidity,
                 MessageId = letter.MessageId,
                 Sender = letter.Sender,
                 Subject = letter.Subject,
@@ -228,8 +278,10 @@ public class ProcessedLetterStore
 
     /// <summary>
     /// Помечает письма как попавшие в отправленный отчёт.
+    /// <paramref name="forwardSkipReason"/> заполняется, когда пересылка писем выключена:
+    /// письма, отчитанные при пустом ForwardEmails, задним числом не пересылаются.
     /// </summary>
-    public void MarkNotified(IEnumerable<(string Mailbox, uint Uid)> letters)
+    public void MarkNotified(IEnumerable<(string Mailbox, uint Uid)> letters, string? forwardSkipReason = null)
     {
         var now = DateTime.UtcNow;
         lock (_sync)
@@ -238,8 +290,86 @@ public class ProcessedLetterStore
             {
                 var letter = FindLocked(mailboxUsername, uid);
                 if (letter != null)
+                {
                     letter.NotifiedUtc = now;
+
+                    if (forwardSkipReason != null && letter.ForwardSkipped == null)
+                        letter.ForwardSkipped = forwardSkipReason;
+                }
             }
+        }
+    }
+
+    /// <summary>
+    /// Письма без сделки, которые ещё можно переслать (без учёта адресатов —
+    /// какие именно адреса ещё не получили письмо, решает вызывающая сторона).
+    /// </summary>
+    public List<(string Mailbox, LetterRecord Letter)> GetForwardCandidates()
+    {
+        lock (_sync)
+        {
+            var result = new List<(string, LetterRecord)>();
+            foreach (var (mailboxUsername, mailbox) in _state.Mailboxes)
+            {
+                foreach (var letter in mailbox.Letters)
+                {
+                    if (letter.Outcome == OutcomeNoDeal && letter.ForwardSkipped == null)
+                        result.Add((mailboxUsername, letter));
+                }
+            }
+
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Фиксирует доставку пересылки адресату.
+    /// </summary>
+    public void MarkForwarded(string mailboxUsername, uint uid, string address)
+    {
+        lock (_sync)
+        {
+            var letter = FindLocked(mailboxUsername, uid);
+            if (letter == null)
+                return;
+
+            var record = GetForwardingLocked(letter, address);
+            record.ForwardedUtc = DateTime.UtcNow;
+            record.GaveUp = null;
+        }
+    }
+
+    /// <summary>
+    /// Считает неудачную попытку отправки пересылки адресату.
+    /// Возвращает номер попытки: по нему вызывающая сторона решает, пора ли сдаваться.
+    /// </summary>
+    public int RegisterForwardFailure(string mailboxUsername, uint uid, string address)
+    {
+        lock (_sync)
+        {
+            var letter = FindLocked(mailboxUsername, uid);
+            if (letter == null)
+                return 0;
+
+            var record = GetForwardingLocked(letter, address);
+            record.Attempts++;
+            return record.Attempts;
+        }
+    }
+
+    /// <summary>
+    /// Отмечает, что пересылка адресату невозможна (письмо переместили, изменилась
+    /// нумерация UID, письмо больше лимита SMTP): повторять попытки бессмысленно.
+    /// </summary>
+    public void MarkForwardGaveUp(string mailboxUsername, uint uid, string address, string reason)
+    {
+        lock (_sync)
+        {
+            var letter = FindLocked(mailboxUsername, uid);
+            if (letter == null)
+                return;
+
+            GetForwardingLocked(letter, address).GaveUp = reason;
         }
     }
 
@@ -271,6 +401,20 @@ public class ProcessedLetterStore
         return mailbox.Letters.FirstOrDefault(l => l.Uid == uid);
     }
 
+    private static ForwardingRecord GetForwardingLocked(LetterRecord letter, string address)
+    {
+        letter.Forwarding ??= new Dictionary<string, ForwardingRecord>(StringComparer.OrdinalIgnoreCase);
+
+        var key = address.Trim();
+        if (!letter.Forwarding.TryGetValue(key, out var record))
+        {
+            record = new ForwardingRecord();
+            letter.Forwarding[key] = record;
+        }
+
+        return record;
+    }
+
     /// <summary>
     /// Удаляет записи с вынесенным вердиктом старше срока хранения.
     /// Письма без вердикта не удаляются, даже если они старые: это признак проблемы.
@@ -292,7 +436,7 @@ public class ProcessedLetterStore
         try
         {
             if (!File.Exists(_filePath))
-                return new ProcessedLettersState();
+                return CreateEmptyState();
 
             var json = File.ReadAllText(_filePath);
             var state = JsonSerializer.Deserialize<ProcessedLettersState>(json, SerializerOptions);
@@ -303,7 +447,7 @@ public class ProcessedLetterStore
                 Console.WriteLine(
                     $"⚠️{StateFilePath}: формат состояния не совпадает с текущим (v{CurrentVersion}). " +
                     "История писем не переносится, точка отсчёта будет взята из ящика.");
-                return new ProcessedLettersState();
+                return CreateEmptyState();
             }
 
             if (state.Mailboxes.Comparer != StringComparer.OrdinalIgnoreCase)
@@ -312,13 +456,53 @@ public class ProcessedLetterStore
                     state.Mailboxes, StringComparer.OrdinalIgnoreCase);
             }
 
+            MigrateForwarding(state);
             return state;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"⚠️Не удалось прочитать {StateFilePath}: {ex.Message}. Состояние будет создано заново.");
-            return new ProcessedLettersState();
+            return CreateEmptyState();
         }
+    }
+
+    private static ProcessedLettersState CreateEmptyState() => new()
+    {
+        // Новое состояние: пересылать нечего, миграция истории не нужна.
+        ForwardingInitialized = true
+    };
+
+    /// <summary>
+    /// Приводит словари пересылки к регистронезависимому виду и один раз отмечает
+    /// письма, отчитанные до появления пересылки, как «пересылать не нужно».
+    /// </summary>
+    private static void MigrateForwarding(ProcessedLettersState state)
+    {
+        foreach (var mailbox in state.Mailboxes.Values)
+        {
+            foreach (var letter in mailbox.Letters)
+            {
+                if (letter.Forwarding != null && letter.Forwarding.Comparer != StringComparer.OrdinalIgnoreCase)
+                {
+                    letter.Forwarding = new Dictionary<string, ForwardingRecord>(
+                        letter.Forwarding, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+        }
+
+        if (state.ForwardingInitialized)
+            return;
+
+        foreach (var mailbox in state.Mailboxes.Values)
+        {
+            foreach (var letter in mailbox.Letters)
+            {
+                if (letter.NotifiedUtc != null && letter.Forwarding == null && letter.ForwardSkipped == null)
+                    letter.ForwardSkipped = "отчитано до появления пересылки";
+            }
+        }
+
+        state.ForwardingInitialized = true;
     }
 
     /// <summary>
